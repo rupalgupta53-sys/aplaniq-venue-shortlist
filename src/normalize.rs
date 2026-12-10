@@ -1,0 +1,978 @@
+//! Turns the messy source JSON into the typed model in `models.rs`.
+//!
+//! Rules of this module:
+//! - never panic on bad data; unrecognised input becomes an `Unknown(reason)`;
+//! - never invent a value (missing price is not zero, unknown wifi is not good);
+//! - keep the keyword lists below in one place so the heuristics are easy to review.
+
+use std::collections::BTreeSet;
+use std::fmt;
+
+use serde_json::Value;
+
+use crate::models::*;
+
+/// Year assumed when availability text names a month but no year. Provisional:
+/// the client has not confirmed the year.
+pub const PROVISIONAL_YEAR: i32 = 2027;
+
+/// Stated throughput at or above this counts as a strong connection.
+const STRONG_MBPS: u32 = 100;
+
+const MANDATORY_CATERING_WORDS: [&str; 3] = ["mandatory", "compulsory", "verplicht"];
+const SEPARATE_CATERING_WORDS: [&str; 4] = ["separate", "extra", "additional", "not included"];
+const QUALIFIER_WORDS: [&str; 5] = ["most", "book", "ahead", "except", "prefer"];
+const FAR_CITIES: [&str; 2] = ["amsterdam", "eindhoven"];
+/// Words ignored when comparing venue names for duplicates.
+const NAME_STOPWORDS: [&str; 6] = ["het", "de", "the", "utrecht", "cs", "centraal"];
+
+static NULL: Value = Value::Null;
+
+// ---- file level -------------------------------------------------------------
+
+/// Problems with the file as a whole. Individual bad records never cause these.
+#[derive(Debug)]
+pub enum DatasetError {
+    InvalidJson(String),
+    MissingVenues,
+    Empty,
+}
+
+impl fmt::Display for DatasetError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            DatasetError::InvalidJson(e) => write!(f, "input is not valid JSON: {e}"),
+            DatasetError::MissingVenues => {
+                write!(f, "input JSON has no top-level \"venues\" array")
+            }
+            DatasetError::Empty => write!(f, "input contains no venue records"),
+        }
+    }
+}
+
+impl std::error::Error for DatasetError {}
+
+/// Parses the whole file. File-level problems are errors; record-level problems
+/// are collected in `Dataset::invalid` while valid records are kept.
+pub fn parse_dataset(text: &str) -> Result<Dataset, DatasetError> {
+    let root: Value =
+        serde_json::from_str(text).map_err(|e| DatasetError::InvalidJson(e.to_string()))?;
+    let records = root
+        .get("venues")
+        .and_then(Value::as_array)
+        .ok_or(DatasetError::MissingVenues)?;
+    if records.is_empty() {
+        return Err(DatasetError::Empty);
+    }
+
+    let exported_at = text_of(root.get("exported_at").unwrap_or(&NULL));
+    let source = text_of(root.get("source").unwrap_or(&NULL));
+    let reference_year = exported_at.as_deref().and_then(year_prefix);
+
+    let mut venues: Vec<Venue> = Vec::new();
+    let mut invalid = Vec::new();
+    let mut seen_ids = BTreeSet::new();
+
+    for (position, raw) in records.iter().enumerate() {
+        match normalize_venue(raw, reference_year) {
+            Ok(venue) if !seen_ids.insert(venue.id.clone()) => invalid.push(InvalidRecord {
+                position,
+                id: Some(venue.id),
+                reason: "duplicate id: an earlier record already uses it".to_string(),
+                raw: raw.clone(),
+            }),
+            Ok(venue) => venues.push(venue),
+            Err(reason) => invalid.push(InvalidRecord {
+                position,
+                id: text_of(raw.get("id").unwrap_or(&NULL)),
+                reason,
+                raw: raw.clone(),
+            }),
+        }
+    }
+
+    detect_duplicates(&mut venues);
+    Ok(Dataset {
+        exported_at,
+        source,
+        venues,
+        invalid,
+    })
+}
+
+fn year_prefix(timestamp: &str) -> Option<i32> {
+    timestamp.get(..4)?.parse().ok()
+}
+
+// ---- record level -----------------------------------------------------------
+
+/// Normalises one record. `Err` only when the record cannot be identified.
+pub fn normalize_venue(raw: &Value, reference_year: Option<i32>) -> Result<Venue, String> {
+    if !raw.is_object() {
+        return Err("record is not a JSON object".to_string());
+    }
+    let id = text_of(field(raw, "id")).ok_or("id is missing or not a non-empty string")?;
+
+    let mut warnings = Vec::new();
+    let mut required_text = |key: &str, fallback: &str| {
+        text_of(field(raw, key)).unwrap_or_else(|| {
+            warnings.push(format!("{key} is missing"));
+            fallback.to_string()
+        })
+    };
+    let name = required_text("name", "(no name)");
+    let city = required_text("city", "(no city)");
+    let notes = text_of(field(raw, "notes")).unwrap_or_default();
+
+    let capacity = parse_capacity(field(raw, "capacity"));
+    if capacity.basis == CapacityBasis::NotStated && matches!(capacity.seated, Seated::Known { .. })
+    {
+        warnings.push(
+            "capacity configuration not stated: treated provisionally as seated plenary \
+             capacity (not verified as theatre seating)"
+                .to_string(),
+        );
+    }
+
+    Ok(Venue {
+        id,
+        name,
+        city,
+        capacity,
+        breakouts: parse_breakouts(field(raw, "breakout_rooms")),
+        pricing: parse_pricing(field(raw, "price"), field(raw, "catering_included"), &notes),
+        accessibility: parse_accessibility(field(raw, "wheelchair_accessible"), &notes),
+        wifi: classify_wifi(field(raw, "wifi")),
+        daylight: classify_daylight(field(raw, "daylight")),
+        availability: parse_availability(field(raw, "availability")),
+        location: parse_location(
+            field(raw, "nearest_station"),
+            field(raw, "city"),
+            field(raw, "walk_minutes"),
+        ),
+        staleness: detect_staleness(&notes, reference_year),
+        duplicates: Vec::new(),
+        warnings,
+        notes,
+        raw: raw.clone(),
+    })
+}
+
+// ---- small helpers ----------------------------------------------------------
+
+fn field<'a>(raw: &'a Value, key: &str) -> &'a Value {
+    raw.get(key).unwrap_or(&NULL)
+}
+
+/// Trimmed non-empty string, or None.
+fn text_of(value: &Value) -> Option<String> {
+    match value {
+        Value::String(s) if !s.trim().is_empty() => Some(s.trim().to_string()),
+        _ => None,
+    }
+}
+
+/// All digit runs in the text, in order.
+fn numbers_in(text: &str) -> Vec<u32> {
+    let mut numbers = Vec::new();
+    let mut current = String::new();
+    for c in text.chars().chain(std::iter::once(' ')) {
+        if c.is_ascii_digit() {
+            current.push(c);
+        } else if !current.is_empty() {
+            if let Ok(n) = current.parse() {
+                numbers.push(n);
+            }
+            current.clear();
+        }
+    }
+    numbers
+}
+
+fn mentions_any(text: &str, words: &[&str]) -> bool {
+    words.iter().any(|w| text.contains(w))
+}
+
+fn is_range(text: &str) -> bool {
+    text.contains('-') || text.contains('–') || text.contains(" to ")
+}
+
+// ---- capacity ---------------------------------------------------------------
+
+fn unknown_capacity(reason: &str) -> Capacity {
+    Capacity {
+        seated: Seated::Unknown(reason.to_string()),
+        standing: None,
+        other_layouts: Vec::new(),
+        basis: CapacityBasis::NotStated,
+    }
+}
+
+fn single_figure(n: u64) -> Capacity {
+    match u32::try_from(n) {
+        Ok(0) | Err(_) => unknown_capacity(
+            "capacity is 0 or out of range: treated as a broken value, not as zero capacity",
+        ),
+        Ok(n) => Capacity {
+            seated: Seated::Known { min: n, max: n },
+            ..unknown_capacity("")
+        },
+    }
+}
+
+/// Seated plenary capacity. Standing never counts as seated.
+pub fn parse_capacity(value: &Value) -> Capacity {
+    match value {
+        Value::Number(n) => match n.as_u64() {
+            Some(n) => single_figure(n),
+            None => unknown_capacity("capacity is not a positive whole number"),
+        },
+        Value::String(s) => parse_capacity_text(s),
+        Value::Object(map) => {
+            let mut capacity = unknown_capacity("no seated or theatre figure in capacity object");
+            for (key, figure) in map {
+                let Some(n) = figure.as_u64().and_then(|n| u32::try_from(n).ok()) else {
+                    continue;
+                };
+                let key_lower = key.to_lowercase();
+                if key_lower.contains("standing") {
+                    capacity.standing = Some(n);
+                } else if n == 0 {
+                    continue;
+                } else if key_lower.contains("theatre") {
+                    capacity.seated = Seated::Known { min: n, max: n };
+                    capacity.basis = CapacityBasis::Theatre;
+                } else if key_lower.contains("seated")
+                    && matches!(capacity.seated, Seated::Unknown(_))
+                {
+                    capacity.seated = Seated::Known { min: n, max: n };
+                    capacity.basis = CapacityBasis::Seated;
+                } else {
+                    capacity.other_layouts.push((key.clone(), n));
+                }
+            }
+            capacity
+        }
+        Value::Null => unknown_capacity("capacity missing"),
+        _ => unknown_capacity("capacity has an unrecognised type"),
+    }
+}
+
+fn parse_capacity_text(text: &str) -> Capacity {
+    let lower = text.trim().to_lowercase();
+    let names_layout = mentions_any(&lower, &["seat", "theatre", "standing", "cabaret"]);
+
+    if names_layout {
+        // e.g. "90 seated / 130 standing"
+        let mut capacity = unknown_capacity("no seated or theatre figure in capacity text");
+        for part in lower.split(['/', ',', ';']) {
+            let Some(&n) = numbers_in(part).first() else {
+                continue;
+            };
+            if part.contains("standing") {
+                capacity.standing = Some(n);
+            } else if n == 0 {
+                continue;
+            } else if part.contains("theatre") || part.contains("seat") {
+                if matches!(capacity.seated, Seated::Unknown(_)) {
+                    capacity.seated = Seated::Known { min: n, max: n };
+                    capacity.basis = if part.contains("theatre") {
+                        CapacityBasis::Theatre
+                    } else {
+                        CapacityBasis::Seated
+                    };
+                }
+            } else {
+                capacity.other_layouts.push((part.trim().to_string(), n));
+            }
+        }
+        return capacity;
+    }
+
+    let numbers = numbers_in(&lower);
+    if is_range(&lower) {
+        return match numbers.as_slice() {
+            [min, max] if min <= max && *min > 0 => Capacity {
+                seated: Seated::Known {
+                    min: *min,
+                    max: *max,
+                },
+                ..unknown_capacity("")
+            },
+            _ => unknown_capacity("capacity range is not recognised"),
+        };
+    }
+    match (
+        lower.chars().all(|c| c.is_ascii_digit()),
+        numbers.as_slice(),
+    ) {
+        (true, [n]) => single_figure(u64::from(*n)),
+        _ => unknown_capacity("capacity text is not recognised"),
+    }
+}
+
+/// Number of breakout rooms. "3 (one is the lounge)" becomes the range 2..=3.
+pub fn parse_breakouts(value: &Value) -> Breakouts {
+    let known = |min, max, note| Breakouts::Known { min, max, note };
+    match value {
+        Value::Number(n) => match n.as_u64().and_then(|n| u32::try_from(n).ok()) {
+            Some(n) => known(n, n, None),
+            None => Breakouts::Unknown("breakout count is not a whole number".to_string()),
+        },
+        Value::String(s) => {
+            let lower = s.trim().to_lowercase();
+            let numbers = numbers_in(&lower);
+            match numbers.as_slice() {
+                [min, max] if is_range(&lower) && min <= max => known(*min, *max, None),
+                [n] if lower.contains("lounge") => {
+                    known(n.saturating_sub(1), *n, Some(s.trim().to_string()))
+                }
+                [n] if lower.chars().all(|c| c.is_ascii_digit()) => known(*n, *n, None),
+                _ => Breakouts::Unknown(format!("breakout count not recognised: '{}'", s.trim())),
+            }
+        }
+        Value::Null => Breakouts::Unknown("breakout count missing".to_string()),
+        _ => Breakouts::Unknown("breakout count has an unrecognised type".to_string()),
+    }
+}
+
+// ---- pricing ----------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ParsedAmount {
+    pub value: f64,
+    /// Set when a separator had to be interpreted.
+    pub note: Option<String>,
+}
+
+/// Reads the first number in the text. A single '.' or ',' followed by exactly
+/// three digits (and at most three digits before it) is a thousands separator,
+/// so "7.900" is 7900, not 7.9. Otherwise '.' or ',' is a decimal separator.
+pub fn parse_amount(text: &str) -> Option<ParsedAmount> {
+    let start = text.find(|c: char| c.is_ascii_digit())?;
+    let token: String = text[start..]
+        .chars()
+        .take_while(|c| c.is_ascii_digit() || *c == '.' || *c == ',')
+        .collect();
+    let token = token.trim_end_matches(['.', ',']);
+
+    let dots = token.matches('.').count();
+    let commas = token.matches(',').count();
+    let mut note = None;
+
+    let normalized = if dots > 0 && commas > 0 {
+        // The separator that appears last is the decimal one.
+        let decimal = if token.rfind('.') > token.rfind(',') {
+            '.'
+        } else {
+            ','
+        };
+        let thousands = if decimal == '.' { ',' } else { '.' };
+        token.replace(thousands, "").replace(decimal, ".")
+    } else if dots + commas > 0 {
+        let sep = if dots > 0 { '.' } else { ',' };
+        let count = dots + commas;
+        let last = token.rfind(sep)?;
+        let after = token.len() - last - 1;
+        let before = token.find(sep)?;
+        if count > 1 || (after == 3 && (1..=3).contains(&before)) {
+            let cleaned = token.replace(sep, "");
+            note = Some(format!(
+                "'{token}' read as {cleaned}: '{sep}' treated as a thousands separator"
+            ));
+            cleaned
+        } else {
+            token.replace(',', ".")
+        }
+    } else {
+        token.to_string()
+    };
+
+    let value: f64 = normalized.parse().ok()?;
+    Some(ParsedAmount { value, note })
+}
+
+fn currency_from_code(code: &str) -> Currency {
+    match code.trim().to_uppercase().as_str() {
+        "EUR" => Currency::Eur,
+        other => Currency::Other(other.to_string()),
+    }
+}
+
+fn vat_from_text(text: &str) -> Vat {
+    let lower = text.to_lowercase();
+    if mentions_any(&lower, &["excl", "ex.", "ex btw", "exclusief"]) {
+        Vat::Excl
+    } else if lower.contains("incl") {
+        Vat::Incl
+    } else {
+        Vat::Unknown
+    }
+}
+
+fn amount_of(value: &Value) -> Option<ParsedAmount> {
+    match value {
+        Value::Number(n) => n.as_f64().map(|value| ParsedAmount { value, note: None }),
+        Value::String(s) => parse_amount(s),
+        _ => None,
+    }
+}
+
+/// Builds the venue charge; every missing piece makes the whole charge unknown
+/// (never zero).
+fn build_charge(
+    unit: Option<Unit>,
+    amount: Option<ParsedAmount>,
+    currency: Option<Currency>,
+    vat: Vat,
+    assumptions: &mut Vec<String>,
+) -> Charge {
+    let Some(unit) = unit else {
+        return Charge::Unknown("price unit (per day / per person) not stated".to_string());
+    };
+    let Some(amount) = amount.filter(|a| a.value > 0.0) else {
+        return Charge::Unknown("price amount missing, zero or unreadable".to_string());
+    };
+    let Some(currency) = currency else {
+        return Charge::Unknown("price currency not stated".to_string());
+    };
+    assumptions.extend(amount.note);
+    Charge::Quoted(Quote {
+        unit,
+        amount: amount.value,
+        currency,
+        vat,
+    })
+}
+
+pub fn parse_pricing(price: &Value, catering_flag: &Value, notes: &str) -> Pricing {
+    let mut assumptions = Vec::new();
+    let mut min_spend = None;
+
+    let charge = match price {
+        Value::Object(map) => {
+            let get = |key: &str| map.get(key).unwrap_or(&NULL);
+            let unit = match text_of(get("type")).map(|t| t.to_lowercase()).as_deref() {
+                Some("per_day") => Some(Unit::PerDay),
+                Some("per_half_day") => Some(Unit::PerHalfDay),
+                Some("per_person") => Some(Unit::PerPerson),
+                _ => None,
+            };
+            let currency = text_of(get("currency")).map(|c| currency_from_code(&c));
+            let vat = text_of(get("vat")).map_or(Vat::Unknown, |v| vat_from_text(&v));
+            if let (Some(min), Some(currency)) = (amount_of(get("minimum_spend")), &currency) {
+                min_spend = Some(Money {
+                    amount: min.value,
+                    currency: currency.clone(),
+                    // The source does not say whether the minimum includes VAT.
+                    vat: Vat::Unknown,
+                });
+            }
+            build_charge(
+                unit,
+                amount_of(get("amount")),
+                currency,
+                vat,
+                &mut assumptions,
+            )
+        }
+        Value::String(text) => parse_price_text(text, &mut assumptions),
+        Value::Null => Charge::Unknown("price missing".to_string()),
+        _ => Charge::Unknown("price has an unrecognised type".to_string()),
+    };
+
+    let (catering, catering_note) = parse_catering(catering_flag, notes);
+    Pricing {
+        charge,
+        min_spend,
+        catering,
+        catering_note,
+        assumptions,
+    }
+}
+
+/// Free-text prices such as "€4.200 per dagdeel ex. BTW".
+fn parse_price_text(text: &str, assumptions: &mut Vec<String>) -> Charge {
+    let lower = text.to_lowercase();
+    let Some(amount) = parse_amount(&lower) else {
+        return Charge::Unknown(format!("price has no amount: '{}'", text.trim()));
+    };
+    let unit = if mentions_any(&lower, &["dagdeel", "half day", "half-day", "halve dag"]) {
+        Some(Unit::PerHalfDay)
+    } else if mentions_any(&lower, &["per persoon", "per person", " pp", "p.p."]) {
+        Some(Unit::PerPerson)
+    } else if mentions_any(&lower, &["per dag", "per day", "/day"]) {
+        Some(Unit::PerDay)
+    } else {
+        None
+    };
+    let currency = if lower.contains('€') || lower.contains("eur") {
+        Some(Currency::Eur)
+    } else if lower.contains('$') || lower.contains("usd") {
+        Some(Currency::Other("USD".to_string()))
+    } else {
+        None
+    };
+    assumptions.push(format!("price read from free text: '{}'", text.trim()));
+    build_charge(
+        unit,
+        Some(amount),
+        currency,
+        vat_from_text(&lower),
+        assumptions,
+    )
+}
+
+/// Combines the catering flag with the notes. A flag never overrides notes that
+/// contradict it, and mandatory catering is never dropped.
+pub fn parse_catering(flag: &Value, notes: &str) -> (Catering, Option<String>) {
+    let lower = notes.to_lowercase();
+    let mentions_catering = lower.contains("catering") || lower.contains("caterer");
+    let mandatory = mentions_catering && mentions_any(&lower, &MANDATORY_CATERING_WORDS);
+    let separate = mentions_catering && mentions_any(&lower, &SEPARATE_CATERING_WORDS);
+    let note = mentions_catering.then(|| notes.trim().to_string());
+
+    let catering = match flag {
+        Value::Bool(true) if mandatory || separate => Catering::Conflicting(format!(
+            "catering flagged as included, but notes say otherwise: '{}'",
+            notes.trim()
+        )),
+        Value::Bool(true) => Catering::Included,
+        _ if mandatory => Catering::MandatoryExtra(notes.trim().to_string()),
+        Value::Bool(false) => Catering::NotIncluded,
+        Value::String(s) if s.trim().eq_ignore_ascii_case("partial") => Catering::Partial,
+        Value::Null => Catering::Unknown("catering flag missing".to_string()),
+        other => Catering::Unknown(format!("catering flag not recognised: {other}")),
+    };
+    (catering, note)
+}
+
+/// Venue-only cost in EUR at `headcount`, with the calculation spelled out.
+/// `vat_rate` is an assumed ceiling (e.g. 0.21), not a verified tax rate.
+pub fn estimate_cost(pricing: &Pricing, headcount: u32, vat_rate: f64) -> Estimate {
+    let quote = match &pricing.charge {
+        Charge::Quoted(q) => q,
+        Charge::Unknown(reason) => {
+            return Estimate::Unavailable(format!("venue charge unknown: {reason}"))
+        }
+    };
+    if let Currency::Other(code) = &quote.currency {
+        return Estimate::Unavailable(format!(
+            "priced in {code}: the dataset has no exchange rate, so it cannot be compared with EUR"
+        ));
+    }
+
+    let mut steps = Vec::new();
+    let (units_low, units_high) = match quote.unit {
+        Unit::PerDay => (1.0, 1.0),
+        Unit::PerPerson => (f64::from(headcount), f64::from(headcount)),
+        // Event length is not fixed, so a half-day price spans one to two units.
+        Unit::PerHalfDay => (1.0, 2.0),
+    };
+    let mut low = quote.amount * units_low;
+    let base_high = quote.amount * units_high;
+    steps.push(format!(
+        "venue charge {:.2} x {units_low} to {units_high} unit(s) ({:?}) = {low:.2} to {base_high:.2} as quoted",
+        quote.amount, quote.unit
+    ));
+
+    let mut high = match quote.vat {
+        Vat::Incl => base_high,
+        Vat::Excl | Vat::Unknown => {
+            let gross = base_high * (1.0 + vat_rate);
+            steps.push(format!(
+                "VAT not included in quote: assumed ceiling {:.0}% (unverified) -> {gross:.2}",
+                vat_rate * 100.0
+            ));
+            gross
+        }
+    };
+
+    if let Some(min) = &pricing.min_spend {
+        if min.currency != Currency::Eur {
+            return Estimate::Unavailable("minimum spend is not in EUR".to_string());
+        }
+        low = low.max(min.amount);
+        high = high.max(min.amount * (1.0 + vat_rate));
+        steps.push(format!(
+            "minimum spend {:.2} (VAT status unknown) applied as a floor",
+            min.amount
+        ));
+    }
+
+    Estimate::Known(CostEstimate { low, high, steps })
+}
+
+// ---- accessibility, wifi, daylight --------------------------------------------
+
+/// Wheelchair access across all required spaces (plenary and breakouts).
+pub fn parse_accessibility(value: &Value, notes: &str) -> Accessibility {
+    let stairs_only = notes.to_lowercase().contains("stairs only");
+    match value {
+        Value::Bool(true) if stairs_only => Accessibility::Partial(
+            "listed as accessible, but notes mention stairs only (conflicting evidence)"
+                .to_string(),
+        ),
+        Value::Bool(true) => Accessibility::Confirmed,
+        Value::Bool(false) => {
+            Accessibility::Failed("listed as not wheelchair accessible".to_string())
+        }
+        Value::String(s) => {
+            let lower = s.trim().to_lowercase();
+            let partial = |why: &str| {
+                if stairs_only {
+                    Accessibility::Failed(format!("'{}' and notes say stairs only", s.trim()))
+                } else {
+                    Accessibility::Partial(format!("{why}: '{}'", s.trim()))
+                }
+            };
+            if lower.is_empty() || matches!(lower.as_str(), "unknown" | "n/a" | "?") {
+                Accessibility::Unknown("accessibility stated as unknown".to_string())
+            } else if lower == "no" || lower == "false" {
+                Accessibility::Failed("listed as not wheelchair accessible".to_string())
+            } else if lower.starts_with("yes") && lower.contains("except") {
+                partial("accessible with exceptions")
+            } else if lower == "yes" || lower == "true" {
+                if stairs_only {
+                    Accessibility::Partial(
+                        "listed as accessible, but notes mention stairs only (conflicting evidence)"
+                            .to_string(),
+                    )
+                } else {
+                    Accessibility::Confirmed
+                }
+            } else if mentions_any(&lower, &["ground floor only", "lift", "elevator"]) {
+                partial("access limited to some floors")
+            } else {
+                Accessibility::Unknown(format!("accessibility text not recognised: '{}'", s.trim()))
+            }
+        }
+        Value::Null => Accessibility::Unknown("accessibility missing".to_string()),
+        _ => Accessibility::Unknown("accessibility has an unrecognised type".to_string()),
+    }
+}
+
+/// Wi-Fi quality from the listing text. Only stated evidence counts as positive.
+pub fn classify_wifi(value: &Value) -> Wifi {
+    let Some(text) = text_of(value) else {
+        return Wifi::Unclear("wifi not described".to_string());
+    };
+    let lower = text.to_lowercase();
+
+    if mentions_any(
+        &lower,
+        &["weak", "complaint", "terrible", "poor", "unreliable"],
+    ) {
+        Wifi::Poor(format!("listing reports a problem: '{text}'"))
+    } else if mentions_any(&lower, &["backup only", "only in"]) {
+        Wifi::Unclear(format!(
+            "coverage of the main rooms not described: '{text}'"
+        ))
+    } else if mentions_any(&lower, &["guest", "fair"]) {
+        Wifi::Unclear(format!("no evidence of event-grade reliability: '{text}'"))
+    } else if lower.contains("gbps") || mbps_in(&lower).is_some_and(|m| m >= STRONG_MBPS) {
+        Wifi::Strong
+    } else if mentions_any(&lower, &["fiber", "fibre", "good", "excellent"])
+        || mbps_in(&lower).is_some()
+    {
+        Wifi::Adequate
+    } else {
+        Wifi::Unclear(format!("wifi text not recognised: '{text}'"))
+    }
+}
+
+/// The number written before "mbps", if any.
+fn mbps_in(lower: &str) -> Option<u32> {
+    let before = &lower[..lower.find("mbps")?];
+    numbers_in(before).last().copied()
+}
+
+pub fn classify_daylight(value: &Value) -> Daylight {
+    match value {
+        Value::Bool(true) => Daylight::Yes,
+        Value::Bool(false) => Daylight::No,
+        Value::String(s) => {
+            let lower = s.trim().to_lowercase();
+            if lower.starts_with("yes") {
+                Daylight::Yes
+            } else if mentions_any(&lower, &["partial", "limited", "mixed"]) {
+                Daylight::Partial
+            } else if lower == "no" || lower.starts_with("no windows") {
+                Daylight::No
+            } else {
+                Daylight::Unknown
+            }
+        }
+        _ => Daylight::Unknown,
+    }
+}
+
+// ---- availability -------------------------------------------------------------
+
+/// 0 = Sunday ... 6 = Saturday (Sakamoto's algorithm).
+fn weekday(year: i32, month: i32, day: i32) -> i32 {
+    const OFFSETS: [i32; 12] = [0, 3, 2, 5, 0, 3, 5, 1, 4, 6, 2, 4];
+    let y = if month < 3 { year - 1 } else { year };
+    (y + y / 4 - y / 100 + y / 400 + OFFSETS[(month - 1) as usize] + day) % 7
+}
+
+/// Which of Tuesday / Thursday the given March days fall on.
+fn tue_thu_of_march_days(days: &[u32]) -> (bool, bool) {
+    let weekdays: Vec<i32> = days
+        .iter()
+        .map(|d| weekday(PROVISIONAL_YEAR, 3, *d as i32))
+        .collect();
+    (weekdays.contains(&2), weekdays.contains(&4))
+}
+
+/// General March availability. Never proves availability on a specific date.
+pub fn parse_availability(value: &Value) -> Availability {
+    let Some(text) = text_of(value) else {
+        return Availability::Unknown("availability missing".to_string());
+    };
+    let lower = text.to_lowercase();
+    if matches!(lower.as_str(), "ask" | "unknown" | "n/a") {
+        return Availability::Unknown(format!("availability is '{text}'"));
+    }
+
+    let numbers = numbers_in(&lower);
+    if let Some(year) = numbers.iter().find(|n| **n >= 1000) {
+        if *year as i32 != PROVISIONAL_YEAR {
+            return Availability::Unknown(format!(
+                "availability refers to {year}, not the provisional {PROVISIONAL_YEAR}"
+            ));
+        }
+    }
+
+    let tokens: Vec<&str> = lower
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|t| !t.is_empty())
+        .collect();
+    let named = |names: &[&str]| tokens.iter().any(|t| names.contains(t));
+    let march = named(&["march", "mar"]);
+    let day_numbers = |part: &str| -> Vec<u32> {
+        numbers_in(part)
+            .into_iter()
+            .filter(|n| (1..=31).contains(n))
+            .collect()
+    };
+    let qualifier = mentions_any(&lower, &QUALIFIER_WORDS).then(|| text.clone());
+
+    if lower.contains("fully booked") {
+        // "fully booked except 9 and 11 March" lists the open days.
+        let Some(except_at) = lower.find("except") else {
+            return if march || named(&["q1"]) {
+                Availability::Unavailable(format!("fully booked: '{text}'"))
+            } else {
+                Availability::Unknown(format!("fully booked, but period unclear: '{text}'"))
+            };
+        };
+        let dates = day_numbers(&lower[except_at..]);
+        let (tuesday, thursday) = tue_thu_of_march_days(&dates);
+        return if !march {
+            Availability::Unknown(format!("open dates listed without a month: '{text}'"))
+        } else if tuesday || thursday {
+            Availability::Open(OpenDays {
+                tuesday,
+                thursday,
+                dates,
+                qualifier,
+            })
+        } else {
+            Availability::Unavailable(format!("no Tuesday or Thursday open: '{text}'"))
+        };
+    }
+
+    // Specific dates ("Tue 9, 16 March") unless the numbers are lead times ("6 weeks").
+    let (before_exception, _) = lower.split_once("except").unwrap_or((&lower, ""));
+    let explicit_dates = if march && !lower.contains("week") {
+        day_numbers(before_exception)
+    } else {
+        Vec::new()
+    };
+
+    let weekdays_range = (named(&["mon", "monday", "mondays"])
+        && named(&["fri", "friday", "fridays"]))
+        || named(&["weekdays"]);
+    let (tuesday, thursday) = if explicit_dates.is_empty() {
+        (
+            weekdays_range || named(&["tue", "tues", "tuesday", "tuesdays"]),
+            weekdays_range || named(&["thu", "thur", "thurs", "thursday", "thursdays"]),
+        )
+    } else {
+        tue_thu_of_march_days(&explicit_dates)
+    };
+    let any_weekday = weekdays_range
+        || named(&[
+            "mon",
+            "monday",
+            "mondays",
+            "tue",
+            "tues",
+            "tuesday",
+            "tuesdays",
+            "wed",
+            "wednesday",
+            "wednesdays",
+            "thu",
+            "thur",
+            "thurs",
+            "thursday",
+            "thursdays",
+            "fri",
+            "friday",
+            "fridays",
+            "sat",
+            "saturday",
+            "saturdays",
+            "sun",
+            "sunday",
+            "sundays",
+        ]);
+
+    if tuesday || thursday {
+        if march {
+            Availability::Open(OpenDays {
+                tuesday,
+                thursday,
+                dates: explicit_dates,
+                qualifier,
+            })
+        } else {
+            Availability::Unknown(format!("weekdays stated but no month: '{text}'"))
+        }
+    } else if any_weekday && march {
+        Availability::Unavailable(format!("no Tuesday or Thursday listed: '{text}'"))
+    } else {
+        Availability::Unknown(format!("availability text not recognised: '{text}'"))
+    }
+}
+
+// ---- location -------------------------------------------------------------------
+
+/// "Utrecht CS" and "Utrecht Centraal" are the same station.
+fn normalize_station(name: &str) -> String {
+    let mut words: Vec<&str> = name.split_whitespace().collect();
+    if let Some(last) = words.last_mut() {
+        if last.eq_ignore_ascii_case("cs") {
+            *last = "Centraal";
+        }
+    }
+    words.join(" ")
+}
+
+pub fn parse_location(station: &Value, city: &Value, walk: &Value) -> Location {
+    let station = text_of(station).map(|s| normalize_station(&s));
+    let walk = match walk {
+        Value::Number(n) => {
+            n.as_u64()
+                .and_then(|n| u32::try_from(n).ok())
+                .map_or(Walk::Unknown, |minutes| Walk::Minutes {
+                    minutes,
+                    approx: false,
+                })
+        }
+        Value::String(s) => numbers_in(s)
+            .first()
+            .map_or(Walk::Unknown, |&minutes| Walk::Minutes {
+                minutes,
+                approx: s.contains('~') || s.to_lowercase().contains("approx"),
+            }),
+        _ => Walk::Unknown,
+    };
+
+    let city_lower = text_of(city).unwrap_or_default().to_lowercase();
+    let class = match &station {
+        None => StationClass::Unknown,
+        Some(name) => {
+            let lower = name.to_lowercase();
+            if name == "Utrecht Centraal" {
+                StationClass::UtrechtCentraal
+            } else if FAR_CITIES
+                .iter()
+                .any(|c| lower.contains(c) || city_lower.contains(c))
+            {
+                StationClass::FarForOtherHalf
+            } else if lower.starts_with("utrecht ") {
+                StationClass::OtherUtrecht
+            } else {
+                StationClass::OtherCity
+            }
+        }
+    };
+    Location {
+        station,
+        walk,
+        class,
+    }
+}
+
+// ---- staleness and duplicates -----------------------------------------------------
+
+/// Looks for "rate from <year>" / "last updated <year>" in the notes. A year
+/// before the export year marks only the time-sensitive facts as stale.
+pub fn detect_staleness(notes: &str, reference_year: Option<i32>) -> Option<Staleness> {
+    let reference_year = reference_year?;
+    let lower = notes.to_lowercase();
+    let phrases = [
+        ("rate from", vec![Fact::Price]),
+        ("last updated", vec![Fact::Price, Fact::Availability]),
+    ];
+    for (phrase, facts) in phrases {
+        let Some(at) = lower.find(phrase) else {
+            continue;
+        };
+        let year = numbers_in(&lower[at + phrase.len()..])
+            .into_iter()
+            .find(|n| (1990..=2100).contains(n))
+            .map(|n| n as i32);
+        if let Some(year) = year.filter(|y| *y < reference_year) {
+            return Some(Staleness {
+                facts,
+                year,
+                evidence: notes.trim().to_string(),
+            });
+        }
+    }
+    None
+}
+
+/// Words of the venue name that identify it, without articles, city and
+/// station words ("Het Spoorhuis (Utrecht CS)" -> {"spoorhuis"}).
+fn core_name(name: &str) -> BTreeSet<String> {
+    name.to_lowercase()
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|t| !t.is_empty() && !NAME_STOPWORDS.contains(t))
+        .map(str::to_string)
+        .collect()
+}
+
+/// Flags venues that share a station and whose core names are the same or one
+/// contains the other. Fills `Venue::duplicates` symmetrically; removes nothing
+/// and copies no attributes between records.
+pub fn detect_duplicates(venues: &mut [Venue]) {
+    let keys: Vec<(Option<String>, BTreeSet<String>)> = venues
+        .iter()
+        .map(|v| (v.location.station.clone(), core_name(&v.name)))
+        .collect();
+
+    for i in 0..venues.len() {
+        for j in (i + 1)..venues.len() {
+            let (station_i, name_i) = &keys[i];
+            let (station_j, name_j) = &keys[j];
+            let similar = !name_i.is_empty()
+                && !name_j.is_empty()
+                && station_i.is_some()
+                && station_i == station_j
+                && (name_i.is_subset(name_j) || name_j.is_subset(name_i));
+            if similar {
+                let (id_i, id_j) = (venues[i].id.clone(), venues[j].id.clone());
+                venues[i].duplicates.push(id_j);
+                venues[j].duplicates.push(id_i);
+            }
+        }
+    }
+    for venue in venues.iter_mut() {
+        venue.duplicates.sort();
+    }
+}

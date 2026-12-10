@@ -48,7 +48,16 @@ Table in REQUIREMENTS §3; ties: score ↓, high cost ↑ (unknown last), id ↑
 ## D11 — Architecture
 Flat modules: models → normalize → filter → ranking → output → main. Raw serde structs hold messy fields as `serde_json::Value` so no record fails deserialisation. `AppError` enum, no anyhow/thiserror. Hand-parsed args; no clap/regex/chrono.
 
-## Open items for next review (do not block Phase 3 design)
-1. `--catering-separate` scope switch: yes/no?
-2. Bare numeric capacity = seated (A2): confirm.
-3. Stale rows (v010 "2025 rate", v030 "last updated 2023"): warning only (current proposal) or Needs confirmation?
+## Final decisions (review round 2, 2026-12-10)
+1. **`--catering-separate`** approved (implemented in 4b/4d). Default = all-in. With the flag: venue-only cost is assessed on its own and labelled "venue-only budget assessment"; the output must not claim the all-in budget is met; all catering warnings are kept.
+2. **Bare numeric capacity** = provisional seated capacity (A2); raw value kept; warning "configuration not stated"; never described as verified theatre seating.
+3. **Stale information**: critical stale facts → Needs confirmation (not rejection). v010: price (2025 rate); v030: price and availability (last updated 2023). Original text preserved; the facts to revalidate are named; unrelated fields (capacity, access, wifi…) are not invalidated. (`Venue::staleness`; the Needs-confirmation rule is applied in 4b.)
+4. **Empty dataset** → clear error, non-zero exit (`DatasetError::Empty`; exit code in 4d).
+5. Architecture refinements: file-level errors (`DatasetError`) separate from record-level problems (`Dataset::invalid`); domain enums, no generic wrappers; raw record kept on every `Venue`; price components kept separate (charge, minimum spend, catering status + verbatim note, VAT per component, currency, estimate, assumptions list); `estimate_cost` returns the calculation steps; ranking takes only non-rejected evaluations; focused CLI (`--input`, `--headcount`, `--budget`, `--catering-separate`, `--help`).
+
+## Implementation notes (Phase 4a)
+- `src/lib.rs` added (integration tests in `tests/` need a library crate); `main.rs` is a placeholder until 4d.
+- `serde` dropped from Cargo.toml: records are parsed as `serde_json::Value`, so only `serde_json` is needed.
+- Availability with weekdays but **no month** is `Unknown` (v008 "Tuesdays only", v020 "Tuesdays", v025 "Tue/Thu"). This is stricter than the first dry-run table, which read them as open; outcomes are unchanged (v008, v025 are rejected on other grounds; v020 is already Needs confirmation).
+- Specific-date detection heuristic: numbers count as March dates only if the text names March and does not mention "week(s)" (so "book 6 weeks ahead" is a lead time). Covered by tests.
+- Half-day price (v003): cost range spans 1–2 units because event length is not fixed.

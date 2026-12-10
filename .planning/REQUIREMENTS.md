@@ -65,11 +65,13 @@ Budget decision (H7), default scope = **all-in** as the client stated:
 - catering `Included` but `low ≤ 15,000 < high` → `Unknown` (depends on VAT treatment)
 - catering not included/partial/mandatory/conflicting/unknown → `Unknown` ("total event cost not established; venue-only €low–€high"; mandatory catering explicitly stated)
 
-Open for review: a `--catering-separate` switch (client: "catering might be a separate budget") under which venue-only `high ≤ budget` would pass. Not in scope until approved.
+`--catering-separate` (approved): venue-only `high ≤ budget` passes H7 for catering-excluded venues, labelled "venue-only budget assessment"; mandatory/conflicting catering still produces warnings.
 
 ## 5. Functional requirements
 
-- FR1 CLI `venue-shortlist [--input PATH] [--headcount N] [--budget EUR]`, `--help`; defaults `data/venues.json`, 120, 15000.
+- FR1 CLI `venue-shortlist [--input PATH] [--headcount N] [--budget EUR] [--catering-separate]`, `--help`; defaults `data/venues.json`, 120, 15000, all-in budget scope. `--catering-separate` = venue-only budget assessment, labelled as such; never claims the all-in budget is met; catering warnings kept.
+- FR1a Empty dataset → application error, non-zero exit.
+- FR1b Stale facts (notes: "rate from <earlier year>", "last updated <earlier year>") → H-check Unknown for the named facts (price; price+availability) → Needs confirmation; original text shown; unrelated fields unaffected.
 - FR2 Malformed **file** → clear error + non-zero exit. A malformed **record** → reported as invalid/Needs-confirmation-style entry with reason; never aborts the run. (An unparseable record cannot pass hard checks; classified Rejected only if a *confirmed* failure exists, else Needs confirmation — it cannot be silently dropped.)
 - FR3 Normalise every field into typed enums with explicit `Unknown`; retain the raw value beside each parsed value.
 - FR4 Preserve ids; every input record appears exactly once in the output (eligible + needs-confirmation + rejected = N).
