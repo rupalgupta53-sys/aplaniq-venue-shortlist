@@ -38,7 +38,7 @@ fn pricing(price: Value, catering: Value, notes: &str) -> Pricing {
 fn estimate(pricing: &Pricing, headcount: u32) -> CostEstimate {
     match estimate_cost(pricing, headcount, VAT) {
         Estimate::Known(c) => c,
-        Estimate::Unavailable(why) => panic!("expected an estimate, got: {why}"),
+        other => panic!("expected a known estimate, got {other:?}"),
     }
 }
 
@@ -106,7 +106,7 @@ fn record_with_unreadable_fields_is_still_a_venue_with_unknowns() {
     let v = &dataset.venues[0];
     assert!(matches!(v.capacity.seated, Seated::Unknown(_)));
     assert!(matches!(v.pricing.charge, Charge::Unknown(_)));
-    assert!(matches!(v.wifi, Wifi::Unclear(_)));
+    assert_eq!(v.wifi.verdict, WifiVerdict::Unclear);
     assert!(dataset.invalid.is_empty());
 }
 
@@ -442,11 +442,23 @@ fn per_day_and_per_person_are_compared_on_the_same_basis() {
 }
 
 #[test]
-fn half_day_price_spans_one_to_two_units() {
+fn half_day_price_is_preserved_and_never_multiplied() {
     let p = pricing(json!("€4.200 per dagdeel ex. BTW"), json!("partial"), "");
-    let c = estimate(&p, 120);
-    close(c.low, 4200.0);
-    close(c.high, 8400.0 * 1.21);
+    // The original reading stays available on the pricing.
+    let Charge::Quoted(q) = &p.charge else {
+        panic!("expected quote")
+    };
+    assert_eq!(
+        (q.unit, q.amount, q.vat),
+        (Unit::PerHalfDay, 4200.0, Vat::Excl)
+    );
+
+    let Estimate::Uncertain(u) = estimate_cost(&p, 120, VAT) else {
+        panic!("a half-day price must not produce a total")
+    };
+    assert_eq!(u.quoted, 4200.0, "not doubled, not VAT-adjusted");
+    assert_eq!((u.unit, u.vat), (Unit::PerHalfDay, Vat::Excl));
+    assert!(u.reason.contains("duration") && u.reason.contains("booking terms"));
 }
 
 #[test]
@@ -571,40 +583,99 @@ fn ground_floor_only_with_stairs_only_breakouts_fails() {
 
 #[test]
 fn accessible_flag_contradicted_by_notes_is_not_confirmed() {
-    let result = parse_accessibility(&json!(true), "Breakouts upstairs, stairs only.");
+    let result = parse_accessibility(&json!(true), "Roof terrace is stairs only.");
     let Accessibility::Partial(why) = result else {
         panic!("conflicting evidence must not be Confirmed, got {result:?}")
     };
     assert!(why.contains("conflicting"));
 }
 
+#[test]
+fn breakouts_reachable_only_by_stairs_fail_whatever_the_flag_says() {
+    let notes = "Plenary on ground floor, breakouts upstairs (stairs only).";
+    for flag in [json!(true), json!("yes"), json!(null), json!("unknown")] {
+        let result = parse_accessibility(&flag, notes);
+        assert!(
+            matches!(&result, Accessibility::Failed(why) if why.contains("breakout")),
+            "{flag}: {result:?}"
+        );
+    }
+}
+
 // ---- wifi and daylight ------------------------------------------------------------
 
+fn wifi(text: &str) -> Wifi {
+    classify_wifi(&json!(text))
+}
+
 #[test]
-fn wifi_with_stated_throughput_or_fibre_is_positive() {
-    for strong in [
-        "fiber 1 Gbps",
-        "fiber, 1 Gbps, dedicated event network",
-        "fiber 500 Mbps",
-    ] {
-        assert_eq!(classify_wifi(&json!(strong)), Wifi::Strong, "{strong}");
-    }
-    for adequate in ["fiber", "good", "fiber 50 Mbps"] {
+fn dedicated_event_network_is_high_confidence_evidence() {
+    let w = wifi("fiber, 1 Gbps, dedicated event network");
+    assert_eq!(
+        (w.verdict, w.confidence),
+        (WifiVerdict::Acceptable, Confidence::High)
+    );
+    assert!(w.evidence.contains(&WifiEvidence::DedicatedEventNetwork));
+    assert!(w.evidence.contains(&WifiEvidence::Fiber));
+    assert!(w
+        .evidence
+        .contains(&WifiEvidence::Bandwidth { mbps: 1000.0 }));
+}
+
+#[test]
+fn fibre_is_medium_confidence_evidence() {
+    for text in ["fiber", "fiber 500 Mbps", "fiber 1 Gbps"] {
+        let w = wifi(text);
         assert_eq!(
-            classify_wifi(&json!(adequate)),
-            Wifi::Adequate,
-            "{adequate}"
+            (w.verdict, w.confidence),
+            (WifiVerdict::Acceptable, Confidence::Medium),
+            "{text}"
         );
     }
 }
 
 #[test]
-fn wifi_problems_are_poor() {
-    assert!(matches!(classify_wifi(&json!("weak")), Wifi::Poor(_)));
-    assert!(matches!(
-        classify_wifi(&json!("complaints reported")),
-        Wifi::Poor(_)
-    ));
+fn a_general_rating_is_low_confidence_evidence() {
+    let w = wifi("good");
+    assert_eq!(
+        (w.verdict, w.confidence),
+        (WifiVerdict::Acceptable, Confidence::Low)
+    );
+    assert_eq!(w.evidence, vec![WifiEvidence::GoodRating]);
+}
+
+#[test]
+fn bandwidth_alone_is_not_evidence_of_reliability() {
+    for text in ["1 Gbps", "500 Mbps"] {
+        let w = wifi(text);
+        assert_eq!(w.verdict, WifiVerdict::Unclear, "{text}");
+        assert!(matches!(w.evidence[0], WifiEvidence::Bandwidth { .. }));
+    }
+}
+
+#[test]
+fn reported_problems_override_advertised_bandwidth() {
+    let w = wifi("fiber 1 Gbps, complaints reported");
+    assert_eq!(
+        (w.verdict, w.confidence),
+        (WifiVerdict::Poor, Confidence::High)
+    );
+    // The positive-looking evidence is still recorded, just outvoted.
+    assert!(w
+        .evidence
+        .contains(&WifiEvidence::Bandwidth { mbps: 1000.0 }));
+    assert!(w
+        .evidence
+        .iter()
+        .any(|e| matches!(e, WifiEvidence::ReportedComplaints(_))));
+
+    for text in [
+        "weak",
+        "complaints reported",
+        "dedicated network but unreliable",
+    ] {
+        assert_eq!(wifi(text).verdict, WifiVerdict::Poor, "{text}");
+    }
 }
 
 #[test]
@@ -614,11 +685,24 @@ fn insufficient_wifi_evidence_never_becomes_positive() {
         json!("guest wifi"),
         json!("fair"),
         json!("4G backup only in casemates"),
+        json!("fiber, guest wifi"),
         json!("available"),
         json!(""),
     ] {
-        assert!(matches!(classify_wifi(&vague), Wifi::Unclear(_)), "{vague}");
+        let w = classify_wifi(&vague);
+        assert_eq!(
+            (w.verdict, w.confidence),
+            (WifiVerdict::Unclear, Confidence::Low),
+            "{vague}"
+        );
     }
+    assert_eq!(
+        classify_wifi(&json!(null)).evidence,
+        vec![WifiEvidence::NotDescribed]
+    );
+    assert!(wifi("guest wifi")
+        .evidence
+        .contains(&WifiEvidence::GuestOnly));
 }
 
 #[test]
@@ -880,8 +964,9 @@ fn duplicates_do_not_share_attributes() {
     ]);
     let b = venue(&dataset, "b");
     assert_eq!(b.duplicates, ["a"]);
-    assert!(
-        matches!(b.wifi, Wifi::Unclear(_)),
+    assert_eq!(
+        b.wifi.verdict,
+        WifiVerdict::Unclear,
         "no wifi value is borrowed from the duplicate"
     );
     assert_eq!(b.daylight, Daylight::Unknown);
@@ -982,6 +1067,10 @@ fn real_data_pricing_traps() {
         (Unit::PerHalfDay, 4200.0, Vat::Excl)
     );
     assert_eq!(venue(&d, "v003").pricing.catering, Catering::Partial);
+    let Estimate::Uncertain(u) = estimate_cost(&venue(&d, "v003").pricing, 120, VAT) else {
+        panic!("v003's half-day price must stay uncertain")
+    };
+    assert_eq!(u.quoted, 4200.0);
 
     assert!(matches!(
         venue(&d, "v005").pricing.charge,
@@ -1060,16 +1149,17 @@ fn real_data_accessibility() {
 #[test]
 fn real_data_wifi_and_daylight() {
     let d = real();
-    assert_eq!(venue(&d, "v001").wifi, Wifi::Strong);
-    assert_eq!(venue(&d, "v006").wifi, Wifi::Strong);
-    assert_eq!(venue(&d, "v012").wifi, Wifi::Adequate);
-    assert!(matches!(venue(&d, "v004").wifi, Wifi::Poor(_)));
-    assert!(matches!(venue(&d, "v025").wifi, Wifi::Poor(_)));
+    let rated = |id: &str| {
+        let w = &venue(&d, id).wifi;
+        (w.verdict, w.confidence)
+    };
+    assert_eq!(rated("v001"), (WifiVerdict::Acceptable, Confidence::High));
+    assert_eq!(rated("v006"), (WifiVerdict::Acceptable, Confidence::Medium));
+    assert_eq!(rated("v012"), (WifiVerdict::Acceptable, Confidence::Medium));
+    assert_eq!(rated("v004").0, WifiVerdict::Poor);
+    assert_eq!(rated("v025").0, WifiVerdict::Poor);
     for unclear in ["v002", "v005", "v007", "v020"] {
-        assert!(
-            matches!(venue(&d, unclear).wifi, Wifi::Unclear(_)),
-            "{unclear}"
-        );
+        assert_eq!(rated(unclear).0, WifiVerdict::Unclear, "{unclear}");
     }
     assert_eq!(venue(&d, "v004").daylight, Daylight::No);
     assert_eq!(venue(&d, "v016").daylight, Daylight::No);
@@ -1151,4 +1241,630 @@ fn real_data_stale_records_only_affect_time_sensitive_facts() {
     // Unrelated fields of a stale record are still normalised normally.
     assert_eq!(seated(&venue(&d, "v030").capacity), (120, 120));
     assert_eq!(venue(&d, "v030").accessibility, Accessibility::Confirmed);
+}
+
+// ======================================================================================
+// Phase 6 remediation: regression tests for confirmed review defects
+// ======================================================================================
+
+fn availability(text: &str) -> Availability {
+    parse_availability(&json!(text))
+}
+
+fn assert_unknown_availability(text: &str) {
+    assert!(
+        matches!(availability(text), Availability::Unknown(_)),
+        "'{text}' must be Unknown, got {:?}",
+        availability(text)
+    );
+}
+
+// ---- D-01: negated availability must never read as open ------------------------------
+
+#[test]
+fn negated_availability_is_unknown_never_open() {
+    for text in [
+        "No Tuesday or Thursday available in March",
+        "Tuesdays and Thursdays are not available in March",
+        "Not available in March 2027",
+        "Thursdays unavailable in March",
+        "Closed on Tuesdays and Thursdays in March",
+        "Tue/Thu in March - can't confirm",
+        "Tue and Thu in March are booked",
+        "Thu 11 March reserved",
+        "Tue/Thu in March, none left",
+    ] {
+        assert_unknown_availability(text);
+    }
+}
+
+#[test]
+fn the_negation_explanation_quotes_the_listing() {
+    let Availability::Unknown(why) = availability("No Tuesday or Thursday available in March")
+    else {
+        panic!("expected unknown")
+    };
+    assert!(why.contains("negation"));
+    assert!(why.contains("No Tuesday or Thursday available in March"));
+}
+
+// ---- D-02: numbers are only dates when they look like dates --------------------------
+
+#[test]
+fn numbers_that_are_not_dates_do_not_change_the_weekdays() {
+    for (text, tuesday, thursday) in [
+        ("Tue/Thu in March, 3 slots left", true, true),
+        ("Tue/Thu in March, 10 days notice", true, true),
+        ("Thursdays in March, max 2 events per day", false, true),
+        ("Thursdays in March (1 per month)", false, true),
+        ("Tue/Thu in March 3 slots left", true, true),
+        ("Tuesdays in March, 2 rooms free", true, false),
+    ] {
+        let Availability::Open(days) = availability(text) else {
+            panic!("'{text}' should be open, got {:?}", availability(text))
+        };
+        assert_eq!((days.tuesday, days.thursday), (tuesday, thursday), "{text}");
+        assert!(days.dates.is_empty(), "{text}: no number is a date here");
+        assert_eq!(
+            days.qualifier.as_deref(),
+            Some(text),
+            "{text}: the unexplained number stays visible as a caveat"
+        );
+    }
+}
+
+#[test]
+fn numbers_next_to_a_weekday_or_the_month_are_still_dates() {
+    let days = open_days("Tue 9, 16 March; Thu 11 and 25 March");
+    assert_eq!(days.dates, vec![9, 16, 11, 25]);
+    assert!(days.tuesday && days.thursday);
+    assert!(days.qualifier.is_none(), "every number was a date");
+
+    let days = open_days("Tuesday 9th March");
+    assert_eq!(days.dates, vec![9]);
+    assert!(days.tuesday && !days.thursday);
+
+    // 10 March 2027 is a Wednesday.
+    assert!(matches!(
+        availability("Wed 10 March"),
+        Availability::Unavailable(_)
+    ));
+}
+
+// ---- D-03: a booking status is only read when it is the whole statement --------------
+
+#[test]
+fn fully_booked_in_another_month_is_not_a_march_failure() {
+    for text in [
+        "Fully booked in February; March open Tue/Thu",
+        "Fully booked in February",
+        "Fully booked in April, Tue/Thu in March",
+        "March: Tue/Thu available, fully booked in January",
+    ] {
+        assert_unknown_availability(text);
+    }
+}
+
+#[test]
+fn a_whole_statement_booking_status_still_applies() {
+    assert!(matches!(
+        availability("fully booked Q1 2027"),
+        Availability::Unavailable(_)
+    ));
+    assert!(matches!(
+        availability("Fully booked in March 2027"),
+        Availability::Unavailable(_)
+    ));
+    let days = open_days("March 2027: fully booked except 9 and 11 March");
+    assert_eq!(days.dates, vec![9, 11]);
+}
+
+// ---- weekday ranges are not guessed ---------------------------------------------------
+
+#[test]
+fn weekday_ranges_other_than_mon_fri_are_unknown() {
+    for text in [
+        "Mon-Wed in March",
+        "Tue to Thu in March",
+        "Tuesday - Thursday, March",
+    ] {
+        assert_unknown_availability(text);
+    }
+    assert!(open_days("Mon-Fri in March").thursday);
+}
+
+// ---- D-04: Wi-Fi negation, scope and vocabulary --------------------------------------
+
+fn verdict(text: &str) -> WifiVerdict {
+    classify_wifi(&json!(text)).verdict
+}
+
+#[test]
+fn stated_wifi_problems_are_poor_even_next_to_good_words() {
+    for text in [
+        "fiber but unstable",
+        "fiber, not reliable",
+        "fiber 1 Gbps, unreliable",
+        "dedicated network, slow",
+        "fiber, spotty in the breakout rooms",
+        "fiber, frequent dropouts",
+        "fiber, not very reliable",
+        "fiber, wifi not good",
+        "fiber, problems reported",
+    ] {
+        assert_eq!(verdict(text), WifiVerdict::Poor, "{text}");
+    }
+    // The positive-looking evidence is still recorded, just outvoted.
+    let w = classify_wifi(&json!("fiber but unstable"));
+    assert!(w.evidence.contains(&WifiEvidence::Fiber));
+    assert!(w
+        .evidence
+        .iter()
+        .any(|e| matches!(e, WifiEvidence::ReportedWeak(t) if t.contains("unstable"))));
+}
+
+#[test]
+fn a_negated_problem_is_not_a_reported_problem() {
+    for text in [
+        "fiber, no complaints",
+        "fiber, not bad",
+        "fiber without issues",
+        "fiber, never any problems",
+        "fiber, no complaints reported",
+    ] {
+        let w = classify_wifi(&json!(text));
+        assert_eq!(w.verdict, WifiVerdict::Acceptable, "{text}");
+        assert_eq!(
+            w.confidence,
+            Confidence::Medium,
+            "{text}: the fibre is the evidence"
+        );
+        assert!(
+            w.evidence
+                .iter()
+                .any(|e| matches!(e, WifiEvidence::NegatedProblem(_))),
+            "{text}"
+        );
+    }
+}
+
+#[test]
+fn a_negated_problem_alone_is_not_evidence_of_reliability() {
+    for text in ["no complaints", "not bad", "no issues"] {
+        let w = classify_wifi(&json!(text));
+        assert_eq!(w.verdict, WifiVerdict::Unclear, "{text}");
+        assert_eq!(w.confidence, Confidence::Low);
+    }
+}
+
+#[test]
+fn resolved_or_past_problems_are_unclear_not_poor_and_not_acceptable() {
+    for text in [
+        "fiber (complaints resolved in 2026)",
+        "fiber, wifi was terrible last year",
+        "fiber, previously unstable",
+        "fiber; problems fixed",
+        "dedicated network, issues since solved",
+    ] {
+        let w = classify_wifi(&json!(text));
+        assert_eq!(w.verdict, WifiVerdict::Unclear, "{text}");
+        assert!(
+            w.evidence
+                .iter()
+                .any(|e| matches!(e, WifiEvidence::Ambiguous(_))),
+            "{text}"
+        );
+    }
+}
+
+#[test]
+fn negation_does_not_reach_across_a_comma_or_but() {
+    // "no" belongs to the first clause; "unstable" is a plain problem in the second.
+    assert_eq!(verdict("no guest wifi, unstable"), WifiVerdict::Poor);
+    assert_eq!(
+        verdict("fiber, no complaints but unstable"),
+        WifiVerdict::Poor
+    );
+}
+
+#[test]
+fn negated_infrastructure_is_not_counted_as_evidence() {
+    for text in ["no fiber", "not fibre, wifi only", "no dedicated network"] {
+        assert_eq!(verdict(text), WifiVerdict::Unclear, "{text}");
+    }
+}
+
+#[test]
+fn the_supplied_wifi_wording_is_unchanged() {
+    assert_eq!(verdict("complaints reported"), WifiVerdict::Poor);
+    assert_eq!(verdict("weak"), WifiVerdict::Poor);
+    assert_eq!(verdict("guest wifi"), WifiVerdict::Unclear);
+    assert_eq!(verdict("4G backup only in casemates"), WifiVerdict::Unclear);
+    assert_eq!(
+        classify_wifi(&json!("fiber, 1 Gbps, dedicated event network")).confidence,
+        Confidence::High
+    );
+}
+
+// ---- D-05: a range or approximate price is never an exact amount ---------------------
+
+fn price_charge(price: Value) -> Charge {
+    pricing(price, json!(true), "").charge
+}
+
+#[test]
+fn price_ranges_and_from_prices_are_not_exact_amounts() {
+    for price in [
+        json!({"type": "per_person", "amount": "59-65", "currency": "EUR", "vat": "incl"}),
+        json!({"type": "per_person", "amount": "59 - 65", "currency": "EUR", "vat": "incl"}),
+        json!({"type": "per_person", "amount": "59–65", "currency": "EUR", "vat": "incl"}),
+        json!({"type": "per_person", "amount": "from 59", "currency": "EUR", "vat": "incl"}),
+        json!({"type": "per_person", "amount": "vanaf 59", "currency": "EUR", "vat": "incl"}),
+        json!({"type": "per_person", "amount": "~59", "currency": "EUR", "vat": "incl"}),
+        json!({"type": "per_person", "amount": "up to 59", "currency": "EUR", "vat": "incl"}),
+        json!({"type": "per_person", "amount": "59 to 65", "currency": "EUR", "vat": "incl"}),
+        json!({"type": "per_person", "amount": "59/65", "currency": "EUR", "vat": "incl"}),
+        json!("€59-65 per person incl. BTW"),
+        json!("from €59 per person, excl. VAT"),
+        json!("ca. €59 per person incl. BTW"),
+        json!("€59 per person or €4.200 per day"),
+        json!("€59 per person, min 20 persons"),
+    ] {
+        let Charge::Unknown(why) = price_charge(price.clone()) else {
+            panic!("{price} must not give an exact price")
+        };
+        assert!(
+            why.contains("no exact amount is known") || why.contains("range"),
+            "{price}: {why}"
+        );
+    }
+}
+
+#[test]
+fn an_inexact_price_gives_no_estimate_and_keeps_the_original_text() {
+    let p = pricing(json!("€59-65 per person incl. BTW"), json!(true), "");
+    let Estimate::Unavailable(why) = estimate_cost(&p, 120, VAT) else {
+        panic!("a range must not produce a total")
+    };
+    assert!(why.contains("€59-65 per person incl. BTW"), "{why}");
+    assert!(
+        p.assumptions.is_empty(),
+        "nothing was read, so nothing is claimed"
+    );
+}
+
+#[test]
+fn exact_prices_with_separators_and_trailing_text_still_parse() {
+    for (price, expected) in [
+        (json!("€9.800,- per dag excl. BTW"), 9800.0),
+        (json!("€4.200 per dagdeel ex. BTW"), 4200.0),
+        (json!("€ 72,50 per persoon incl. BTW"), 72.5),
+        (json!("€40 pp incl. BTW"), 40.0),
+        (
+            json!({"type":"per_day","amount":"9.800,50","currency":"EUR","vat":"excl"}),
+            9800.5,
+        ),
+    ] {
+        let Charge::Quoted(q) = price_charge(price.clone()) else {
+            panic!("{price} should be an exact price")
+        };
+        assert_eq!(q.amount, expected, "{price}");
+    }
+}
+
+#[test]
+fn an_unreadable_minimum_spend_is_recorded_not_silently_dropped() {
+    let p = pricing(
+        json!({"type":"per_person","amount":95,"currency":"EUR","vat":"excl","minimum_spend":"from 10.000"}),
+        json!(true),
+        "",
+    );
+    assert!(p.min_spend.is_none());
+    assert!(p
+        .assumptions
+        .iter()
+        .any(|a| a.contains("minimum spend") && a.contains("not used")));
+}
+
+// ---- D-14: euro spellings -------------------------------------------------------------
+
+#[test]
+fn common_euro_spellings_are_euros_and_other_currencies_are_not_converted() {
+    for code in ["EUR", "eur", "€", "euro", "EURO", "Euros", " eur "] {
+        let p = pricing(
+            json!({"type":"per_person","amount":60,"currency":code,"vat":"incl"}),
+            json!(true),
+            "",
+        );
+        let Charge::Quoted(q) = p.charge else {
+            panic!("{code}")
+        };
+        assert_eq!(q.currency, Currency::Eur, "{code:?}");
+    }
+    for code in ["USD", "$", "GBP", "CHF"] {
+        let p = pricing(
+            json!({"type":"per_person","amount":60,"currency":code,"vat":"incl"}),
+            json!(true),
+            "",
+        );
+        let Charge::Quoted(q) = &p.charge else {
+            panic!("{code}")
+        };
+        assert!(matches!(q.currency, Currency::Other(_)), "{code}");
+        assert!(
+            matches!(estimate_cost(&p, 120, VAT), Estimate::Unavailable(_)),
+            "{code}"
+        );
+    }
+}
+
+#[test]
+fn free_text_prices_recognise_euro_words_but_not_look_alikes() {
+    let Charge::Quoted(q) = price_charge(json!("60 euro per person incl. BTW")) else {
+        panic!("euro word")
+    };
+    assert_eq!(q.currency, Currency::Eur);
+    // "eur" inside another word is not a currency.
+    assert!(matches!(
+        price_charge(json!("60 neuronal per person incl. BTW")),
+        Charge::Unknown(_)
+    ));
+}
+
+// ---- D-06: walk time is only read when it is clearly minutes -------------------------
+
+fn walk_of(value: Value) -> Walk {
+    parse_location(&json!("Utrecht Centraal"), &json!("Utrecht"), &value).walk
+}
+
+#[test]
+fn only_plain_minutes_are_read_as_walking_time() {
+    for (value, minutes, approx) in [
+        (json!(6), 6, false),
+        (json!(6.0), 6, false),
+        (json!("6"), 6, false),
+        (json!("6 min"), 6, false),
+        (json!("6 minutes"), 6, false),
+        (json!("10min"), 10, false),
+        (json!("~10 min"), 10, true),
+        (json!("~ 10 min"), 10, true),
+        (json!("about 7 minutes"), 7, true),
+        (json!("approx. 12 min"), 12, true),
+        (json!("ca. 5 min"), 5, true),
+    ] {
+        assert_eq!(
+            walk_of(value.clone()),
+            Walk::Minutes { minutes, approx },
+            "{value}"
+        );
+    }
+}
+
+#[test]
+fn distances_ranges_and_other_transport_are_unknown_never_minutes() {
+    for text in [
+        "2 km",
+        "1.5 km",
+        "800 m",
+        "2km",
+        "10-15 min",
+        "10 to 15 min",
+        "5 min by bike",
+        "5 min by car",
+        "7.5 min",
+        "close",
+        "",
+        "min 5",
+        "5 min 10 sec",
+        "1 hour",
+    ] {
+        assert_eq!(walk_of(json!(text)), Walk::Unknown, "{text:?}");
+    }
+    for number in [json!(-3), json!(7.5), json!(null), json!(true)] {
+        assert_eq!(walk_of(number.clone()), Walk::Unknown, "{number}");
+    }
+}
+
+#[test]
+fn an_unreadable_walk_text_is_reported_with_the_original_wording() {
+    let raw = json!({"id": "x", "name": "X", "city": "Utrecht", "nearest_station": "Utrecht Centraal", "walk_minutes": "2 km"});
+    let venue = normalize_venue(&raw, Some(2026)).unwrap();
+    assert_eq!(venue.location.walk, Walk::Unknown);
+    assert!(venue
+        .warnings
+        .iter()
+        .any(|w| w.contains("'2 km'") && w.contains("not understood")));
+    assert_eq!(
+        venue.raw["walk_minutes"], "2 km",
+        "the source value is untouched"
+    );
+}
+
+// ---- D-07: explicit seated ranges ----------------------------------------------------
+
+#[test]
+fn an_explicit_seated_range_keeps_both_ends() {
+    for (text, min, max, basis) in [
+        ("80-120 seated", 80, 120, CapacityBasis::Seated),
+        ("80 - 120 seated", 80, 120, CapacityBasis::Seated),
+        ("120-150 seats", 120, 150, CapacityBasis::Seated),
+        ("100-140 theatre", 100, 140, CapacityBasis::Theatre),
+        ("90 seated", 90, 90, CapacityBasis::Seated),
+    ] {
+        let c = parse_capacity(&json!(text));
+        assert_eq!(c.seated, Seated::Known { min, max }, "{text}");
+        assert_eq!(c.basis, basis, "{text}");
+    }
+}
+
+#[test]
+fn a_seated_range_is_kept_apart_from_standing_and_other_layouts() {
+    let c = parse_capacity(&json!("80-120 seated / 150-200 standing"));
+    assert_eq!(c.seated, Seated::Known { min: 80, max: 120 });
+    assert_eq!(c.standing, Some(200));
+
+    let c = parse_capacity(&json!("100-150 standing"));
+    assert!(
+        matches!(c.seated, Seated::Unknown(_)),
+        "standing never becomes seated"
+    );
+    assert_eq!(c.standing, Some(150));
+
+    let c = parse_capacity(&json!("120 theatre / 60-80 cabaret"));
+    assert_eq!(c.seated, Seated::Known { min: 120, max: 120 });
+    assert_eq!(c.other_layouts, vec![("60-80 cabaret".to_string(), 80)]);
+}
+
+#[test]
+fn seated_and_standing_in_one_part_are_not_guessed() {
+    for text in ["seated 90 - 130 standing", "90 seated 130 standing"] {
+        let c = parse_capacity(&json!(text));
+        assert!(matches!(c.seated, Seated::Unknown(_)), "{text}");
+        assert_eq!(c.standing, None, "{text}: no figure is assigned");
+    }
+}
+
+#[test]
+fn a_reversed_or_three_figure_seated_text_is_not_used() {
+    for text in ["120-80 seated", "80-100-120 seated"] {
+        assert!(
+            matches!(parse_capacity(&json!(text)).seated, Seated::Unknown(_)),
+            "{text}"
+        );
+    }
+}
+
+// ---- D-13: integer-valued floats ------------------------------------------------------
+
+#[test]
+fn integer_valued_floats_are_read_like_integers() {
+    assert_eq!(parse_capacity(&json!(130.0)), parse_capacity(&json!(130)));
+    assert_eq!(parse_breakouts(&json!(4.0)), parse_breakouts(&json!(4)));
+    assert_eq!(walk_of(json!(5.0)), walk_of(json!(5)));
+    let c = parse_capacity(&json!({"plenary_theatre": 140.0, "standing": 200.0}));
+    assert_eq!(c.seated, Seated::Known { min: 140, max: 140 });
+    assert_eq!(c.standing, Some(200));
+}
+
+#[test]
+fn non_integral_negative_or_oversized_numbers_are_still_rejected() {
+    for number in [
+        json!(130.5),
+        json!(-1.0),
+        json!(-130),
+        json!(1e12),
+        json!(0.0),
+        json!(0),
+    ] {
+        assert!(
+            matches!(parse_capacity(&number).seated, Seated::Unknown(_)),
+            "{number}"
+        );
+    }
+    for number in [json!(4.5), json!(-4.0), json!(1e12)] {
+        assert!(
+            matches!(parse_breakouts(&number), Breakouts::Unknown(_)),
+            "{number}"
+        );
+    }
+    assert!(matches!(
+        parse_breakouts(&json!(0.0)),
+        Breakouts::Known { min: 0, max: 0, .. }
+    ));
+}
+
+// ---- D-11: UTF-8 byte-order mark ------------------------------------------------------
+
+#[test]
+fn a_utf8_byte_order_mark_is_accepted() {
+    let body = json!({"venues": [{"id": "a", "name": "Alpha", "city": "Utrecht"}]}).to_string();
+    let with_bom = format!("\u{feff}{body}");
+    let dataset = parse_dataset(&with_bom).expect("BOM is skipped");
+    assert_eq!(dataset.venues.len(), 1);
+    assert_eq!(dataset.venues[0].name, "Alpha");
+    // Without a BOM nothing changes; garbage after a BOM is still an error.
+    assert!(parse_dataset(&body).is_ok());
+    assert!(matches!(
+        parse_dataset("\u{feff}{ nope"),
+        Err(DatasetError::InvalidJson(_))
+    ));
+}
+
+// ---- D-09: stale-listing phrases --------------------------------------------------------
+
+fn stale_facts(notes: &str) -> Option<(Vec<Fact>, i32)> {
+    detect_staleness(notes, Some(2026)).map(|s| (s.facts, s.year))
+}
+
+#[test]
+fn common_stale_price_phrases_are_recognised() {
+    for notes in [
+        "Rate from 2025 partner sheet.",
+        "Prices valid until 2024.",
+        "Price list 2023",
+        "Pricing from 2022 brochure.",
+        "Tarief vanaf 2024 geldig",
+        "Great venue. Tarieven valid till 2025; catering extra.",
+    ] {
+        let (facts, _) = stale_facts(notes).unwrap_or_else(|| panic!("'{notes}' should be stale"));
+        assert_eq!(facts, vec![Fact::Price], "{notes}: only price is affected");
+    }
+    assert_eq!(stale_facts("Price list 2023").unwrap().1, 2023);
+}
+
+#[test]
+fn update_markers_make_price_and_availability_stale() {
+    for notes in [
+        "Last updated 2023.",
+        "Updated: 2023-05",
+        "Listing refreshed 2021.",
+        "Data verified in 2022",
+    ] {
+        let (facts, _) = stale_facts(notes).unwrap_or_else(|| panic!("'{notes}'"));
+        assert_eq!(facts, vec![Fact::Price, Fact::Availability], "{notes}");
+    }
+}
+
+#[test]
+fn an_availability_statement_with_an_old_date_marks_only_availability() {
+    let (facts, year) = stale_facts("Availability list from 2022.").unwrap();
+    assert_eq!((facts, year), (vec![Fact::Availability], 2022));
+}
+
+#[test]
+fn unrelated_or_current_years_are_not_evidence_of_staleness() {
+    for notes in [
+        "Renovated in 2019.",
+        "Founded 1998. Rebuilt 2015.",
+        "Previous booking: partner day, March 2026 (via Aplaniq).",
+        "Prices include lunch since 2020.",
+        "Prices increased in 2022.",
+        "Rate from 2026 partner sheet.",
+        "Prices valid until 2028.",
+        "Last updated 2026.",
+        "Updated 1999",
+        "Rate from 20250 partner sheet.",
+        "Modern, functional.",
+        "",
+    ] {
+        assert!(stale_facts(notes).is_none(), "'{notes}' must not be stale");
+    }
+}
+
+#[test]
+fn staleness_is_scoped_per_sentence_and_the_oldest_year_is_reported() {
+    let (facts, year) =
+        stale_facts("Rate from 2025. Availability list from 2022. Renovated 2010.").unwrap();
+    assert_eq!(facts, vec![Fact::Price, Fact::Availability]);
+    assert_eq!(year, 2022);
+    // A year in one sentence does not combine with a subject in another.
+    assert!(stale_facts("Renovated in 2019. Prices valid for large groups.").is_none());
+}
+
+#[test]
+fn staleness_keeps_the_original_notes_as_evidence_and_needs_an_export_year() {
+    let notes = "Prices valid until 2024.";
+    let stale = detect_staleness(notes, Some(2026)).unwrap();
+    assert_eq!(stale.evidence, notes);
+    assert!(detect_staleness(notes, None).is_none());
 }

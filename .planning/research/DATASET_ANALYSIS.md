@@ -1,6 +1,7 @@
 # Dataset analysis — data/venues.json
 
 _v2 (2026-12-10): §6 and §8 revised after review round 1 (no hard walk limit; budget/catering model; outcome rules; seated-only capacity)._
+_v3 (2026-12-10, Phase 6 remediation): §6 and §8 now describe the **implemented** behaviour and its test results; the earlier hand-derived dry run is kept only as a note in §8. The analysis of the raw data in §1–§5 and §7 is unchanged._
 
 Source: `exported_at 2026-10-28`, "merged from partner spreadsheet + scraped listings (unverified)".
 30 records, 30 unique ids (v001–v030). SHA-256 of `data/venues.json` equals the supplied file (unmodified).
@@ -91,29 +92,33 @@ A date-by-date parser is over-engineering. Proposal: parse to `{weekdays_open, e
 
 Note: a bare `true` says nothing about *which* rooms. Dataset gives no finer detail; documented as a limitation, not guessed.
 
-## 6. Wi-Fi classification (proposed)
+## 6. Wi-Fi classification (as implemented)
 
-- Strong: `fiber 1 Gbps`, `fiber, 1 Gbps, dedicated event network`, `fiber 500 Mbps`
-- Adequate: `fiber`, `good`
-- Unclear (no evidence of reliability): `guest wifi` (v002), `fair` (v020), `null` (v005)
-- Poor (fails): `weak` (v025), `complaints reported` (v004)
-- Unclear (revised v2): `4G backup only in casemates` (v007) — says nothing about the main rooms; not a confirmed failure, not evidence of reliability
+The verdict, the confidence in it and the evidence are kept apart (`Wifi { verdict, confidence, evidence }`); a speed is evidence, never proof of reliability, and never outweighs a reported problem.
 
-"Fiber" alone is evidence of an uplink, not of in-room event Wi-Fi quality; accepted as adequate and documented as a limitation.
+| Verdict / confidence | Evidence | Supplied records |
+|---|---|---|
+| Acceptable / **high** | dedicated event network | v001 |
+| Acceptable / **medium** | fibre connection (a stated speed is recorded but does not change the confidence) | 22 records: v006, v008, v009, v010, v011, v012, v013, v014, v015, v016, v017, v018, v019, v021, v022, v023, v024, v026, v027, v028, v029, v030 (`fiber`, `fiber 500 Mbps`, `fiber 1 Gbps`) |
+| Acceptable / **low** → Unknown | a bare rating such as `good` | v003 (rejected for other reasons) |
+| Unclear → Unknown | not described (`null`), `guest wifi`, `fair`, partial coverage (`4G backup only in casemates`), speed only, a negated problem alone, a resolved/past problem | v005, v002, v020, v007 |
+| Poor → Fail | a reported problem that is not negated or past: `weak`, `complaints reported`, `unstable`, `not reliable`, … | v025, v004 |
+
+Negation and tense are read per clause (Phase 6): "fiber, no complaints" stays acceptable on the fibre evidence; "fiber but unstable" and "fiber, not reliable" are Poor; "fiber (complaints resolved in 2026)" is Unclear. "fiber" alone is evidence of an uplink, not of in-room event Wi-Fi quality; accepted as medium-confidence evidence and documented as a limitation.
 
 ## 7. Daylight classification (proposed; soft)
 
 Yes: `yes`, `yes, skylights`, `yes, fully glazed`, `yes, greenhouse` · Partial: `partial`, `limited`, `mixed — casemates…` · No: `no`, `no windows in plenary` · Unknown: `null`.
 
-## 8. Per-record outcome under v2 rules (headcount 120, budget €15,000 all-in, assumed VAT ceiling 21%)
+## 8. Per-record outcome as implemented (headcount 120, budget €15,000 all-in, assumed VAT ceiling 21%)
 
-Hand-derived dry run; the implementation must reproduce it (it becomes the golden test).
+This table was first derived by hand and is now pinned by the golden tests (`filtering_tests.rs`, `ranking_tests.rs`, `output_tests.rs`). One difference from the first hand-derived version: **v030 is Needs confirmation, not Eligible**, because the stale-data rule added in Phase 4b makes its price and availability ("Last updated 2023") unconfirmed.
 Cost = venue charge at 120 pax, `low`(as quoted)–`high`(assumed VAT on excl). "cat" = catering stated included.
 
-**Eligible (6)** — total cost established ≤ €15k, all other checks pass:
-v006 (€7,080–8,567, cat; Leidsche Rijn station) · v009 (€11,400–13,794, cat; min spend 10,000 not binding; avail 9 & 11 Mar only) · v012 (€7,680, cat; Amersfoort; "most Thursdays") · v014 (€6,600, cat; **Eindhoven**, ranks low on location) · v021 (€8,160, cat; Den Bosch) · v030 (€8,880, cat; record "last updated 2023").
+**Eligible (5)** — total cost established ≤ €15k, all other checks pass:
+v009 (€11,400–13,794, cat; min spend 10,000 not binding; avail 9 & 11 Mar only; score 80) · v006 (€7,080–8,567, cat; Leidsche Rijn station; 78) · v012 (€7,680, cat; Amersfoort; "most Thursdays"; 75) · v021 (€8,160, cat; Den Bosch; 72) · v014 (€6,600, cat; **Eindhoven**, ranks last on location; 70).
 
-**Needs confirmation (12)**
+**Needs confirmation (13)**
 | id | Open points |
 |---|---|
 | v001 | catering not included → total event cost not established (venue-only €9,800–11,858) |
@@ -128,11 +133,12 @@ v006 (€7,080–8,567, cat; Leidsche Rijn station) · v009 (€11,400–13,794,
 | v026 | catering not included (venue-only €7,200 incl) |
 | v027 | seated capacity not established (`0`; note "up to 150" unused) |
 | v029 | price in USD — non-comparable; no EUR cost |
+| v030 | price and availability stale ("Last updated 2023"): the passing budget and availability checks are unconfirmed |
 
 **Rejected (12)** — confirmed failure(s):
 v002 (breakouts stairs-only; capacity 80–120 and breakout count also ambiguous) · v003 (seated 60; wheelchair false; breakouts 5 ok) · v004 (wifi complaints) · v008 (seated 100) · v010 (seated 110) · v016 (2 breakouts; venue-only ≥ €18,000 > budget) · v017 (seated 90; standing 130 ignored) · v018 (fully booked Q1 2027; mandatory catering flagged) · v019 (seated 85) · v022 (wheelchair false) · v025 (seated 70, 2 breakouts, weak wifi) · v028 (seated 100).
 
-Counts: 6 + 12 + 12 = 30 ✔.
+Counts: 5 + 13 + 12 = 30 ✔. With `--catering-separate`: 8 Eligible (adds v001, v023, v026), 10 Needs confirmation, 12 Rejected. With `--headcount 80`: 7 Eligible, 16 Needs confirmation, 7 Rejected.
 
 Observations
 - Under strict all-in scope only catering-inclusive venues are Eligible; the strongest-fit venues without a catering price (v001, v023, v026) sit in Needs confirmation. This is the direct consequence of "if total cost cannot be established, use Needs confirmation" and is flagged for review (see DECISIONS "open items").

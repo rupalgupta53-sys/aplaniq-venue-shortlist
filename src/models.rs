@@ -142,6 +142,7 @@ pub struct Money {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Unit {
     PerDay,
+    /// Quoted per half-day; how many units an event needs is not known.
     PerHalfDay,
     /// Per-person package (may or may not include catering; see `Catering`).
     PerPerson,
@@ -187,8 +188,20 @@ pub struct CostEstimate {
 #[derive(Debug, Clone, PartialEq)]
 pub enum Estimate {
     Known(CostEstimate),
+    /// A price exists but the total cannot be derived from it (half-day price:
+    /// duration and booking terms unknown).
+    Uncertain(UncertainCost),
     /// Unknown price or non-comparable currency; never treated as zero.
     Unavailable(String),
+}
+
+/// The quoted price, preserved as stated, with no total.
+#[derive(Debug, Clone, PartialEq)]
+pub struct UncertainCost {
+    pub quoted: f64,
+    pub unit: Unit,
+    pub vat: Vat,
+    pub reason: String,
 }
 
 // ---- other attributes ---------------------------------------------------------
@@ -204,13 +217,93 @@ pub enum Accessibility {
     Unknown(String),
 }
 
+/// Wi-Fi assessment. The verdict, how sure we are of it, and the evidence it
+/// rests on are kept apart: bandwidth alone is never proof of reliability, and
+/// an advertised speed cannot outweigh reported problems.
 #[derive(Debug, Clone, PartialEq)]
-pub enum Wifi {
-    Strong,
-    Adequate,
-    /// No evidence of reliability (missing, guest wifi, "fair", partial coverage).
-    Unclear(String),
-    Poor(String),
+pub struct Wifi {
+    pub verdict: WifiVerdict,
+    pub confidence: Confidence,
+    pub evidence: Vec<WifiEvidence>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum WifiVerdict {
+    /// Positive evidence of a reliable connection and no reported problems.
+    Acceptable,
+    /// Explicit reports of weak/unreliable Wi-Fi.
+    Poor,
+    /// Not described, guest-only, partial coverage, a mere "fair", or speed only.
+    Unclear,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Confidence {
+    /// Dedicated event network, or explicit reports of a problem.
+    High,
+    /// Fibre connection.
+    Medium,
+    /// A general rating only, or no usable evidence.
+    Low,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum WifiEvidence {
+    DedicatedEventNetwork,
+    Fiber,
+    /// Advertised bandwidth; informative but not evidence of reliability.
+    Bandwidth {
+        mbps: f64,
+    },
+    GoodRating,
+    FairRating,
+    GuestOnly,
+    PartialCoverage(String),
+    ReportedComplaints(String),
+    ReportedWeak(String),
+    /// A problem word that the text negates ("no complaints", "not bad"). Not
+    /// evidence of a problem, and not evidence of reliability either.
+    NegatedProblem(String),
+    /// A problem mentioned together with "resolved", "was", "last year" and the
+    /// like: the current state cannot be read from it.
+    Ambiguous(String),
+    NotDescribed,
+    Unrecognised(String),
+}
+
+impl WifiEvidence {
+    pub fn describe(&self) -> String {
+        match self {
+            WifiEvidence::DedicatedEventNetwork => "dedicated event network".to_string(),
+            WifiEvidence::Fiber => "fibre connection".to_string(),
+            WifiEvidence::Bandwidth { mbps } => format!("advertised {mbps:.0} Mbps"),
+            WifiEvidence::GoodRating => "rated good".to_string(),
+            WifiEvidence::FairRating => "rated only fair".to_string(),
+            WifiEvidence::GuestOnly => "guest Wi-Fi".to_string(),
+            WifiEvidence::PartialCoverage(t) => format!("partial coverage ('{t}')"),
+            WifiEvidence::ReportedComplaints(t) => format!("complaints reported ('{t}')"),
+            WifiEvidence::ReportedWeak(t) => format!("reported weak/poor ('{t}')"),
+            WifiEvidence::NegatedProblem(t) => format!("no problem stated ('{t}')"),
+            WifiEvidence::Ambiguous(t) => {
+                format!("problem mentioned but unclear whether current ('{t}')")
+            }
+            WifiEvidence::NotDescribed => "not described".to_string(),
+            WifiEvidence::Unrecognised(t) => format!("unrecognised text '{t}'"),
+        }
+    }
+}
+
+impl Wifi {
+    /// "medium confidence; evidence: fibre connection, advertised 500 Mbps"
+    pub fn describe(&self) -> String {
+        let confidence = match self.confidence {
+            Confidence::High => "high",
+            Confidence::Medium => "medium",
+            Confidence::Low => "low",
+        };
+        let evidence: Vec<String> = self.evidence.iter().map(WifiEvidence::describe).collect();
+        format!("{confidence} confidence; evidence: {}", evidence.join(", "))
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]

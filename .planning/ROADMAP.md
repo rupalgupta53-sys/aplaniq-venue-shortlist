@@ -8,11 +8,12 @@
 | — | **Milestone commit: Phase 0–2 planning** | approved by user; made after doc update |
 | 3 | Implementation design (module APIs, types) — `DESIGN.md` | done — approved with refinements |
 | 4a | `models.rs` + `normalize.rs` + normalisation tests | **done** — 70 tests green, fmt/clippy clean; awaiting review |
-| 4b | `filter.rs` + filtering tests | green, diff reviewed |
-| 4c | `ranking.rs` + ranking tests | green, diff reviewed |
-| 4d | `output.rs` + `main.rs` + CLI/error tests | green, output reviewed against the golden table in DATASET_ANALYSIS §8 |
-| 5 | Remaining tests (malformed JSON, missing file, empty dataset, invalid record, duplicates, order-shuffle determinism) | green |
-| 6 | Independent review; fix; record real findings for NOTES.md | |
+| 4b | `filter.rs` + filtering tests | **done** — 135 tests green, fmt/clippy clean; awaiting review |
+| 4c | `ranking.rs` + ranking tests | **done** — 182 tests green, fmt/clippy clean; awaiting review |
+| 4d | `output.rs` + `main.rs` + CLI/error tests | **done** — 244 tests green, fmt/clippy (-D warnings) clean; awaiting review |
+| 5 | Remaining tests (malformed JSON, missing file, empty dataset, invalid record, duplicates, order-shuffle determinism) | covered within 4a–4d (CLI, output and integration tests) |
+| 6 | Independent review (`PHASE_6_REVIEW.md`: PASS WITH FIXES, 5 High / 11 Medium / 9 Low) | done |
+| 6b | Remediation: P0 (D-01…D-07, D-10…D-12), P1 (D-08, D-09, D-13…D-16), D-19 rounding; regression tests for every confirmed defect | **done** — 316 tests green, fmt/clippy (-D warnings) clean; awaiting review. Deferred low items listed in DECISIONS |
 | 7 | README.md, NOTES.md (≤ 2 pages, three sections) | |
 | 8 | `cargo fmt --check`, `cargo test`, `cargo run -- --help`, `cargo run`; git inspection | |
 

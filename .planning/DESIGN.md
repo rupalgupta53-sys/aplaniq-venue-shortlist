@@ -1,5 +1,7 @@
 # Phase 3 — Implementation design (APPROVED 2026-12-10 with refinements; see DECISIONS "Final decisions")
 
+> **Status note (Phase 6 remediation):** this is the design sketch approved at Phase 3. Several details changed during implementation (Wi-Fi model, estimates, CLI options, extra modules). The sections "As built" at the end list the differences; for current rules see `REQUIREMENTS.md` v3 and `DECISIONS.md`. The sketch below is kept as the record of the design that was approved.
+
 Data flow (pure functions, no I/O outside main):
 `read file → RawDataset → normalize_all → Vec<Venue> → detect_duplicates → evaluate → Vec<Evaluation> → rank → render`
 
@@ -78,7 +80,7 @@ fn rank(Vec<Scored>) -> Vec<Scored>                     // sort_by: total ↓, h
 `render(&Report, &Requirements) -> String` (pure; main prints). Sections: banner (assumptions, constants), Eligible ranking (score breakdown, positive reasons, warnings), Needs confirmation (reasons, indicative score, separate), Rejected (all failed checks), duplicate review notes, accounting line `N = e + c + r`. Raw capacity/price/availability text printed for traceability. Wording: "not confirmed accessible", "cost unknown", "date to be confirmed".
 
 ## main.rs
-Hand-rolled args (`--input`, `--headcount`, `--budget`, `--help`). `run(args) -> Result<String, AppError>`; `main` prints and sets exit code. `AppError { Io(path, err), Json(err), NoVenues, BadArgs(String) }` with `Display`. Empty `venues` array → success with a "no venues" message? **Proposal: error `NoVenues`** (non-zero exit), covered by test.
+Hand-rolled args (`--input`, `--headcount`, `--budget`, `--help`) *(as built: `--input`, `--headcount`, `--catering-separate`, `--help`; there is no `--budget`)*. `run(args) -> Result<String, AppError>`; `main` prints and sets exit code. `AppError { Io(path, err), Json(err), NoVenues, BadArgs(String) }` with `Display`. Empty `venues` array → success with a "no venues" message? **Proposal: error `NoVenues`** (non-zero exit), covered by test.
 
 ## Tests (map to brief)
 - `normalization_tests.rs`: capacity (number, range, seated/standing, theatre/cabaret, 0, invalid), amounts ("7.900", "72.5", "€4.200"), pricing (missing, per person/day/half-day, VAT, USD, free text "on request", minimum spend), catering conflicts (v018 mandatory), accessibility (unknown, partial, v002 stairs-only, conflicting), wifi/daylight classes, availability patterns, duplicates (the three clusters + a non-duplicate).
@@ -98,3 +100,14 @@ Hand-rolled args (`--input`, `--headcount`, `--budget`, `--help`). `run(args) ->
 - `Availability::Open(OpenDays { tuesday, thursday, dates, qualifier })`.
 - `Staleness { facts, year, evidence }` added (stale-data policy).
 - `Wifi`/`Accessibility` keep reason strings; `Daylight` has no reason.
+
+## As built in Phases 4b–4d and the Phase 6 remediation (differences from the sketch above)
+- **Modules:** `models`, `normalize`, `filter`, `ranking`, `output` (pure report text), `cli` (arguments, `AppError`, flow, `execute`), `format` (euro formatting, `sanitize`); `src/lib.rs` exposes them so `tests/` can use them; `main.rs` is a thin wrapper that prints the report, sends errors to stderr and sets the exit code.
+- **Wi-Fi:** `Wifi { verdict: WifiVerdict, confidence: Confidence, evidence: Vec<WifiEvidence> }` replaces `Strong/Adequate/Unclear/Poor`; evidence includes `NegatedProblem` and `Ambiguous` (Phase 6).
+- **Estimates:** `Estimate::{Known(CostEstimate{low, high, steps}), Uncertain(UncertainCost), Unavailable(reason)}`; a half-day price is `Uncertain` (never multiplied).
+- **Filter:** `Requirements { headcount, min_breakouts, budget_eur, vat_ceiling, budget_scope }`, `BudgetScope::{AllIn, VenueOnly}`, `Check::{Pass(evidence), Fail(evidence), Unknown(evidence)}`, `Outcome` has no payload (reasons come from `failures()`/`unknowns()`); `evaluate_all` adds duplicate context. Stale facts downgrade Pass and Fail of the dependent check to Unknown.
+- **Ranking:** 7 factors (25/20/20/10/10/10/5), `Scored`, `Ranked`, `Ranking { eligible, needs_confirmation, rejected }`, `compare`, `why_ranked_above`; `score` returns `None` for Rejected.
+- **Errors:** `AppError::{Usage, Read, Dataset, NoUsableVenues}` (exit codes 2, 1, 1, 1); `NoUsableVenues` carries the report so the invalid records are still printed.
+- **Dataset:** `Dataset { venues, invalid }`; the raw record is kept on `Venue.raw`; `InvalidRecord` keeps position, id, reason and raw value.
+- **Parsing (Phase 6):** token-based availability parser with explicit ambiguity rules; per-clause Wi-Fi reading; `exact_amount` guard before `parse_amount`; `parse_walk_text`; `whole_number` for integer-valued floats; sentence-level `detect_staleness`.
+- **Dependencies:** only `serde_json` (records are `serde_json::Value`; `serde` was dropped).
